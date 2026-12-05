@@ -160,3 +160,56 @@ func TestRequestDetailCaptureIncludesBoundConversationObservation(t *testing.T) 
 		t.Fatal("timed out waiting for request detail")
 	}
 }
+
+func TestRequestDetailLiveImageDoesNotDisplaceTextOrChangeRawLog(t *testing.T) {
+	// The image exceeds even the largest live body limit. The handler and
+	// JSONL still receive the raw bytes under their original policies.
+	image := strings.Repeat("QUJD", 300*1024)
+	original := `{"model":"demo","messages":[{"role":"user","content":[{"type":"text","text":"图前文字"},{"type":"image","source":{"type":"base64","data":"` + image + `","media_type":"image/png"}},{"type":"text","text":"图后文字"}]}]}`
+	logPath := t.TempDir() + "/requests.jsonl"
+	t.Setenv("SUB2API_REQUEST_DETAIL_LOG_PATH", logPath)
+	t.Setenv("SUB2API_REQUEST_DETAIL_LOG_MODE", "raw")
+	t.Setenv("SUB2API_REQUEST_DETAIL_LOG_BODY_LIMIT_KB", "256")
+	details := service.NewRequestDetailService()
+	t.Cleanup(details.Stop)
+	events, unsub := details.SubscribeLive(256)
+	defer unsub()
+	router := gin.New()
+	router.Use(RequestDetailCapture(details), func(c *gin.Context) {
+		c.Set(string(ContextKeyAPIKey), &service.APIKey{ID: 7})
+	}, RejectConflictingRequestFields())
+	router.POST("/v1/messages", func(c *gin.Context) {
+		got, err := io.ReadAll(c.Request.Body)
+		if err != nil || string(got) != original {
+			t.Fatal("gateway received a modified body")
+		}
+		c.Status(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(original))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request failed with status %d", rec.Code)
+	}
+	select {
+	case item := <-events:
+		if item.RequestBody != strings.Replace(original, image, "[图片已省略]", 1) ||
+			item.BodyState != service.RequestBodyCaptured || item.RequestSize != len(original) {
+			t.Fatalf("incorrect live preview (state %s, length %d, wire size %d)", item.BodyState, len(item.RequestBody), item.RequestSize)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing live preview")
+	}
+	details.Stop()
+	record, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged service.RequestDetail
+	if err := json.Unmarshal(record, &logged); err != nil {
+		t.Fatal(err)
+	}
+	if logged.RequestBody != original[:256*1024] || logged.BodyState != service.RequestBodyTruncated {
+		t.Fatal("raw logging lost its original body or truncation policy")
+	}
+}

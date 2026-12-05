@@ -161,15 +161,40 @@ func (s *RequestDetailService) SubscribeLive(bodyLimitKB int) (<-chan RequestDet
 }
 
 func (s *RequestDetailService) PublishLive(detail RequestDetail) {
-	if s == nil {
+	s.publishLive(detail, nil)
+}
+
+func (s *RequestDetailService) publishLive(detail RequestDetail, preview *RequestDetailImagePreview) {
+	limit := s.LiveBodyLimit()
+	if limit == 0 {
 		return
+	}
+	if preview != nil {
+		detail.BodyState = RequestBodyCaptured
+	} else {
+		preview = PreviewRequestDetailImages([]byte(detail.RequestBody), limit)
+	}
+	if preview != nil {
+		detail.RequestBody = preview.Body
+		if detail.Model == "" {
+			detail.Model = RequestDetailModel([]byte(preview.Body))
+		}
+		if preview.Truncated {
+			detail.BodyState = RequestBodyTruncated
+		}
+	}
+	if text := PreviewRequestDetailImages([]byte(detail.CurrentUserText), limit); text != nil {
+		detail.CurrentUserText = text.Body
+	}
+	if text := PreviewRequestDetailImages([]byte(detail.PreviousAssistantText), limit); text != nil {
+		detail.PreviousAssistantText = text.Body
 	}
 	s.liveMu.RLock()
 	defer s.liveMu.RUnlock()
 	for ch, limit := range s.liveSubscribers {
 		item := detail
 		if len(item.RequestBody) > limit {
-			item.RequestBody = item.RequestBody[:limit]
+			item.RequestBody = livePreviewPrefix(item.RequestBody, limit)
 			item.BodyState = RequestBodyTruncated
 		}
 		select {
@@ -182,6 +207,11 @@ func (s *RequestDetailService) PublishLive(detail RequestDetail) {
 // Publish fans out without waiting for disk or CLS collection. When the
 // persistent queue is full, that copy is dropped while live delivery proceeds.
 func (s *RequestDetailService) Publish(detail RequestDetail) {
+	s.PublishWithLivePreview(detail, nil)
+}
+
+// PublishWithLivePreview keeps the original captured body for file logging.
+func (s *RequestDetailService) PublishWithLivePreview(detail RequestDetail, preview *RequestDetailImagePreview) {
 	if s == nil {
 		return
 	}
@@ -190,7 +220,7 @@ func (s *RequestDetailService) Publish(detail RequestDetail) {
 		s.persistent.enqueue(detail)
 	}
 	s.persistentMu.RUnlock()
-	s.PublishLive(detail)
+	s.publishLive(detail, preview)
 }
 
 func RequestDetailModel(body []byte) string {

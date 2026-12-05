@@ -18,9 +18,23 @@ import (
 
 type requestDetailBody struct {
 	io.ReadCloser
-	buf   bytes.Buffer
-	limit int
-	total int
+	buf       bytes.Buffer
+	limit     int
+	total     int
+	liveLimit int
+	preview   *service.RequestDetailImagePreview
+}
+
+const liveRequestDetailBodyKey = "request_detail_live_body"
+
+// Read the original, decoded bytes before composite routing may rewrite them.
+// Keep only the bounded preview across the handler's lifetime.
+func prepareRequestDetailPreview(c *gin.Context, decoded []byte) {
+	value, _ := c.Get(liveRequestDetailBodyKey)
+	if body, ok := value.(*requestDetailBody); ok && body.liveLimit > 0 {
+		body.preview = service.PreviewRequestDetailImages(decoded, body.liveLimit)
+		body.liveLimit = 0
+	}
 }
 
 func (b *requestDetailBody) Read(p []byte) (int, error) {
@@ -95,6 +109,9 @@ func RequestDetailCapture(details *service.RequestDetailService) gin.HandlerFunc
 		originalEncoding := c.GetHeader("Content-Encoding")
 		if captureActive && c.Request.Body != nil && c.Request.Method != http.MethodGet {
 			body = &requestDetailBody{ReadCloser: c.Request.Body, limit: bodyLimit}
+			if body.liveLimit = details.LiveBodyLimit(); body.liveLimit > 0 {
+				c.Set(liveRequestDetailBodyKey, body)
+			}
 			c.Request.Body = body
 		}
 		c.Next()
@@ -163,6 +180,10 @@ func RequestDetailCapture(details *service.RequestDetailService) gin.HandlerFunc
 				}
 			}
 		}
-		details.Publish(item)
+		var preview *service.RequestDetailImagePreview
+		if body != nil {
+			preview = body.preview
+		}
+		details.PublishWithLivePreview(item, preview)
 	}
 }
