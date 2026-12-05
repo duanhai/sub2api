@@ -55,6 +55,7 @@ func RejectConflictingRequestFields() gin.HandlerFunc {
 		if doc := requestmodel.TrimUTF8BOM(body); len(doc) != len(body) && requestmodel.LooksLikeJSON(doc) {
 			body = doc
 		}
+		prepareRequestDetailPreview(c, body)
 		requestmodel.ResetRequestBody(c.Request, body)
 
 		field, conflict := requestmodel.ConflictingField(c.GetHeader("Content-Type"), body)

@@ -118,6 +118,7 @@ func groupModelAllowlistModelsFromBody(c *gin.Context) ([]string, bool) {
 		AbortWithRequestBodyReadFailure(c, "middleware.group_model_allowlist", err)
 		return nil, false
 	}
+	prepareRequestDetailPreview(c, body)
 	requestmodel.ResetRequestBody(c.Request, body)
 	return requestmodel.FromBodyCandidates(c.FullPath(), c.GetHeader("Content-Type"), body), true
 }
