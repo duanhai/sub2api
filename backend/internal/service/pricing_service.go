@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -83,6 +84,23 @@ var (
 		CacheCreationInputTokenCostPriority: 2.5e-6,
 		CacheReadInputTokenCost:             0.05e-6,
 		CacheReadInputTokenCostPriority:     0.1e-6,
+		LongContextInputTokenThreshold:      272_000,
+		LongContextInputCostMultiplier:      2,
+		LongContextOutputCostMultiplier:     1.5,
+		SupportsServiceTier:                 true,
+		LiteLLMProvider:                     "openai",
+		Mode:                                "chat",
+		SupportsPromptCaching:               true,
+	}
+	openAIGPT62AstraFallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:                   8e-6,
+		InputCostPerTokenPriority:           16e-6,
+		OutputCostPerToken:                  40e-6,
+		OutputCostPerTokenPriority:          80e-6,
+		CacheCreationInputTokenCost:         10e-6,
+		CacheCreationInputTokenCostPriority: 20e-6,
+		CacheReadInputTokenCost:             0.4e-6,
+		CacheReadInputTokenCostPriority:     0.8e-6,
 		LongContextInputTokenThreshold:      272_000,
 		LongContextInputCostMultiplier:      2,
 		LongContextOutputCostMultiplier:     1.5,
@@ -1662,6 +1680,15 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		}
 		return openAIGPT61TerraFallbackPricing
 	}
+	if base := openai.GPT62ModelID(model); base != "" {
+		if pricing, ok := s.pricingData[base]; ok {
+			return pricing
+		}
+		if base == "gpt-6.2-sol" {
+			return openAIGPT61SolFallbackPricing // Same published token rates.
+		}
+		return openAIGPT62AstraFallbackPricing
+	}
 	if openai.IsGPT61SolModelSpelling(model) {
 		if pricing, ok := s.pricingData["gpt-6.1-sol"]; ok {
 			return pricing
@@ -1746,7 +1773,7 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 
 	// Remote price mirrors can lag new releases. Never bill GPT Image 2.5 / 2.6
 	// using the older image model's rates when its entry is absent.
-	if model == "gpt-image-2.6-flare" || model == "gpt-image-2.6-sunburst" {
+	if isGPTImage26Model(model) {
 		return openAIGPTImage25FallbackPricing
 	}
 	for _, imageModel := range []string{"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"} {
@@ -1835,18 +1862,24 @@ func (s *PricingService) getHashFilePath() string {
 	return filepath.Join(s.cfg.Pricing.DataDir, "model_pricing.sha256")
 }
 
-// ListModelNamesByProvider returns all model names in the catalog whose
-// LiteLLMProvider matches the given provider string (case-insensitive).
-// The returned slice is sorted alphabetically.
-func (s *PricingService) ListModelNamesByProvider(provider string) []string {
+// ListModelNamesForPlatform returns sorted catalog names for channel pricing sync.
+func (s *PricingService) ListModelNamesForPlatform(platform domain.PlatformSpec) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	provider = strings.ToLower(strings.TrimSpace(provider))
+	provider := strings.TrimSpace(platform.LiteLLMProvider)
 	names := make([]string, 0)
 	for name, p := range s.pricingData {
-		if strings.ToLower(p.LiteLLMProvider) == provider {
+		if strings.EqualFold(p.LiteLLMProvider, provider) {
 			names = append(names, name)
+			continue
+		}
+		// Antigravity also routes Gemini models. Their catalog entries can
+		// carry different provider labels (e.g. Gemini or Vertex AI).
+		if platform.ID == domain.PlatformAntigravity && strings.HasPrefix(name, "gemini-") {
+			if _, supported := domain.DefaultAntigravityModelMapping[name]; supported {
+				names = append(names, name)
+			}
 		}
 	}
 	sort.Strings(names)
