@@ -34,6 +34,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
 	startTime := time.Now()
+	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
+		return nil, err
+	}
 
 	// 1. Parse Chat Completions request
 	var ccReq apicompat.ChatCompletionsRequest
@@ -100,6 +103,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	if !account.IsOAuth() {
 		// OAuth accounts get their id from the mimicry below.
 		anthropicBody = withChatCompletionsMetadataUserID(body, anthropicBody)
+		if account.Platform == PlatformAnthropic && account.Type == AccountTypeAPIKey && isClaudeAnthropicModel(mappedModel) {
+			anthropicBody = withClaudeChatSessionFallback(c, anthropicBody)
+		}
 	}
 
 	// 6. Apply Claude Code mimicry for OAuth accounts.
@@ -189,6 +195,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 				AccountName:        account.Name,
 				UpstreamStatusCode: resp.StatusCode,
 				UpstreamRequestID:  resp.Header.Get("x-request-id"),
+				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})

@@ -102,6 +102,7 @@ describe('channel monitor Grok provider', () => {
 
     expect(PROVIDERS).toContain(PROVIDER_GROK)
     expect(PROVIDERS).toContain(PROVIDER_MINIMAX)
+    expect(PROVIDERS).toHaveLength(11)
     const providerButtons = wrapper.findAll('[data-testid^="monitor-provider-"]')
     expect(providerButtons).toHaveLength(PROVIDERS.length)
     for (const provider of PROVIDERS) {
