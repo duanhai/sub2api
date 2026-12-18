@@ -25,6 +25,8 @@ type NonStreamDisconnectDrain struct {
 
 	disconnectedAtUnixNano atomic.Int64
 	stop                   func() bool
+	slotCtx                context.Context
+	cancelSlot             context.CancelFunc
 }
 
 // WithNonStreamDisconnectDrain 为非流式请求开启客户端断开后的上游续跑。timeout<=0 时
@@ -35,6 +37,7 @@ func WithNonStreamDisconnectDrain(ctx context.Context, timeout time.Duration) (c
 		return ctx, nil
 	}
 	drain := &NonStreamDisconnectDrain{Timeout: timeout}
+	drain.slotCtx, drain.cancelSlot = context.WithCancel(context.WithoutCancel(ctx))
 	drain.stop = context.AfterFunc(ctx, func() {
 		drain.disconnectedAtUnixNano.CompareAndSwap(0, time.Now().UnixNano())
 	})
@@ -48,6 +51,15 @@ func NonStreamDisconnectDrainFromContext(ctx context.Context) *NonStreamDisconne
 	}
 	drain, _ := ctx.Value(nonStreamDisconnectDrainKey{}).(*NonStreamDisconnectDrain)
 	return drain
+}
+
+// ConcurrencySlotContext keeps acquired slots alive during a non-stream drain.
+// Admission and queue waits must still use the cancelable request context.
+func ConcurrencySlotContext(ctx context.Context) context.Context {
+	if drain := NonStreamDisconnectDrainFromContext(ctx); drain != nil {
+		return drain.slotCtx
+	}
+	return ctx
 }
 
 // DisconnectedAt 返回客户端断开的时刻；尚未断开返回 false。
@@ -65,6 +77,7 @@ func (d *NonStreamDisconnectDrain) DisconnectedAt() (time.Time, bool) {
 // Stop 回收断开监听（幂等）。
 func (d *NonStreamDisconnectDrain) Stop() {
 	if d != nil && d.stop != nil {
+		d.cancelSlot()
 		d.stop()
 	}
 }

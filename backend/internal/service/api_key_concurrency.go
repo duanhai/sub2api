@@ -61,7 +61,7 @@ func (s *ConcurrencyService) tryAcquireAPIKeySlot(lifetimeCtx, ctx context.Conte
 	if !acquired {
 		return nil, ErrAPIKeyConcurrencyExceeded
 	}
-	return keepAPIKeySlot(lifetimeCtx, cache, apiKeyID, requestID, limit > 0, onLeaseLost, 20*time.Second), nil
+	return keepAPIKeySlot(ConcurrencySlotContext(lifetimeCtx), cache, apiKeyID, requestID, limit > 0, onLeaseLost, 20*time.Second), nil
 }
 
 func keepAPIKeySlot(ctx context.Context, cache APIKeyConcurrencyLimiter, apiKeyID int64, requestID string, enforce bool, onLeaseLost func(), interval time.Duration) func() {

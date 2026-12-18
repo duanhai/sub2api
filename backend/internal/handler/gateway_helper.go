@@ -399,7 +399,7 @@ func (h *ConcurrencyHelper) withAPIKeyAdmission(ctx context.Context, keyID int64
 			return nil, err
 		}
 	}
-	return wrapReleaseOnDone(ctx, func() {
+	return wrapReleaseOnDone(service.ConcurrencySlotContext(ctx), func() {
 		userRelease()
 		keyRelease()
 	}), nil

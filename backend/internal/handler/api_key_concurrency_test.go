@@ -75,6 +75,31 @@ func TestAPIKeyConcurrencySharedUserAndRelease(t *testing.T) {
 	second()
 }
 
+func TestAPIKeyConcurrencyNonStreamDrainHoldsKeyUntilRelease(t *testing.T) {
+	svc := service.NewConcurrencyService(testutil.NewRedisConcurrencyCache(t))
+	helper := NewConcurrencyHelper(svc, SSEPingFormatNone, time.Second)
+	c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+	client, disconnect := context.WithCancel(c.Request.Context())
+	defer disconnect()
+	ctx, drain := service.WithNonStreamDisconnectDrain(client, time.Minute)
+	defer drain.Stop()
+	c.Request = c.Request.WithContext(ctx)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, ConcurrencyLimit: 1})
+	started := false
+	release, err := helper.AcquireUserSlotWithWait(c, 9, 2, false, &started)
+	require.NoError(t, err)
+	defer release()
+	disconnect()
+	require.Never(t, func() bool {
+		counts, err := svc.GetAPIKeyConcurrencyBatch(context.Background(), []int64{1})
+		return err != nil || counts[1] != 1
+	}, 100*time.Millisecond, 10*time.Millisecond)
+	release()
+	counts, err := svc.GetAPIKeyConcurrencyBatch(context.Background(), []int64{1})
+	require.NoError(t, err)
+	require.Zero(t, counts[1])
+}
+
 func TestAPIKeyConcurrencyWebSocketReloadsPolicyBetweenTurns(t *testing.T) {
 	var upstreamRequests atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
