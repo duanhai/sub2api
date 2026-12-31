@@ -64,10 +64,13 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		return nil, err
 	}
 	setGrokResponsesClientToolMapping(c, clientToolMapping)
-	// OpenAI /responses/compact is not a native xAI endpoint. Convert it into a
-	// normal Grok Responses turn that asks for a structured summary, then map the
-	// reply back to an OpenAI compaction item on the way out.
-	if isOpenAIResponsesCompactPath(c) {
+	isCompact := isGrokCompactRequest(c, body)
+	clientStream := reqStream
+	upstreamStream := reqStream && !isCompact
+	// OpenAI /responses/compact and Codex remote compaction v2 are not native xAI
+	// endpoints. Convert them into a normal Grok Responses turn that asks for a
+	// structured summary, then map the reply back to an OpenAI compaction item.
+	if isCompact {
 		patchedBody, err = buildGrokCompactRequestBody(patchedBody)
 		if err != nil {
 			return nil, err
@@ -77,11 +80,14 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	// Codex Responses Lite additional_tools part of the stable tool prefix. If
 	// the client supplied a Claude Code session only through metadata.user_id,
 	// keep using that identity even though metadata is stripped before xAI.
-	cacheIdentityBody := patchedBody
-	if extractClaudeCodeSessionIDFromPayload(body) != "" {
-		cacheIdentityBody = body
+	cacheIdentity := ""
+	if !isCompact {
+		cacheIdentityBody := patchedBody
+		if extractClaudeCodeSessionIDFromPayload(body) != "" {
+			cacheIdentityBody = body
+		}
+		cacheIdentity = resolveGrokCacheIdentity(c, cacheIdentityBody, "", upstreamModel)
 	}
-	cacheIdentity := resolveGrokCacheIdentity(c, cacheIdentityBody, "", upstreamModel)
 	mixedCacheIntentBody := append([]byte(nil), patchedBody...)
 	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, account.IsGrokOAuth())
 	if err != nil {
@@ -101,6 +107,12 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	defer releaseUpstreamCtx()
+
+	stopCompactKeepalive := func() {}
+	if isCompact && clientStream && !openAICompactClientWantsStream(c) && s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
+		stopCompactKeepalive = startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+	}
+	defer stopCompactKeepalive()
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -213,7 +225,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	searchCount := 0
 	imageCount := 0
 	var imageOutputSizes []string
-	if reqStream {
+	if upstreamStream {
 		maxLineSize := defaultMaxLineSize
 		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 			maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -233,7 +245,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		imageCount = streamResult.imageCount
 		imageOutputSizes = streamResult.imageOutputSizes
 	} else {
-		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+		nonStreamResult, err := s.handleNonStreamingResponseWithOptions(ctx, resp, c, account, originalModel, upstreamModel, openAINonStreamingOptions{
+			convertGrokCompact: isCompact,
+			bridgeSSE:          isCompact && clientStream,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -258,7 +273,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 		ReasoningEffort:               reasoningEffort,
-		Stream:                        reqStream,
+		Stream:                        clientStream,
 		OpenAIWSMode:                  false,
 		ResponseHeaders:               resp.Header.Clone(),
 		Duration:                      time.Since(startTime),
@@ -924,6 +939,11 @@ func sanitizeGrokResponsesInput(body []byte) ([]byte, error) {
 // view_image tool in the same turn can make Grok announce a tool call without
 // actually calling it, so remove only that redundant automatic choice.
 func stripRedundantGrokViewImageTool(body []byte) ([]byte, error) {
+	// Check tools before materializing a potentially large input array.
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return body, nil
+	}
 	input := gjson.GetBytes(body, "input")
 	if !input.IsArray() {
 		return body, nil
@@ -949,10 +969,6 @@ func stripRedundantGrokViewImageTool(body []byte) ([]byte, error) {
 		}
 	}
 
-	tools := gjson.GetBytes(body, "tools")
-	if !tools.IsArray() {
-		return body, nil
-	}
 	filtered := make([]json.RawMessage, 0, len(tools.Array()))
 	changed := false
 	for _, tool := range tools.Array() {
@@ -1002,6 +1018,11 @@ func grokResponsesToolDedupKey(tool gjson.Result) string {
 // input items. xAI's untagged ModelInput decoder 422s on those fields.
 // Compaction items stay unmodified per the compact contract.
 func sanitizeGrokReasoningNullContent(body []byte) ([]byte, error) {
+	// An explicit null value cannot be escaped in JSON. No decode is needed
+	// when the literal is absent; false positives use the normal parser.
+	if !bytes.Contains(body, []byte("null")) {
+		return body, nil
+	}
 	input := gjson.GetBytes(body, "input")
 	if !input.Exists() || (!input.IsArray() && !input.IsObject()) {
 		return body, nil
